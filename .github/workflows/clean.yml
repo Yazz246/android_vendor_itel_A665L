@@ -1,0 +1,169 @@
+name: Fix Device and Vendor Trees (A665L)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fix-trees:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Device Tree
+        uses: actions/checkout@v4
+        with:
+          repository: Yazz246/android_device_itel_A665L
+          token: ${{ secrets.GH_TOKEN }}
+          path: device_tree
+
+      - name: Checkout Vendor Tree
+        uses: actions/checkout@v4
+        with:
+          repository: Yazz246/android_vendor_itel_A665L
+          token: ${{ secrets.GH_TOKEN }}
+          path: vendor_tree
+
+      - name: Patch Device Tree (device.mk & BoardConfig.mk)
+        run: |
+          python3 - << 'EOF'
+          import os
+
+          # 1. Fix device.mk
+          dev_mk = "device_tree/device.mk"
+          with open(dev_mk, "r") as f:
+              s = f.read()
+
+          s = s.replace("$(TARGET_VENDOR_RAMDISK_OUT)", "$(TARGET_COPY_OUT_VENDOR_RAMDISK)")
+          s = s.replace("FILESYSTEM_TYPE_system=erofs", "FILESYSTEM_TYPE_system=ext4")
+          s = s.replace("FILESYSTEM_TYPE_vendor=erofs", "FILESYSTEM_TYPE_vendor=ext4")
+
+          with open(dev_mk, "w") as f:
+              f.write(s)
+
+          # 2. Fix BoardConfig.mk
+          bc_mk = "device_tree/BoardConfig.mk"
+          with open(bc_mk, "r") as f:
+              bc = f.read()
+
+          bc = bc.replace("\nTARGET_KERNEL_CONFIG := A665L_defconfig", "\n# TARGET_KERNEL_CONFIG := A665L_defconfig")
+
+          fs_block = """BOARD_FLASH_BLOCK_SIZE := 262144 # (BOARD_KERNEL_PAGESIZE * 64)
+          BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := ext4
+          BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := ext4
+          BOARD_PRODUCTIMAGE_FILE_SYSTEM_TYPE := ext4
+          BOARD_SYSTEM_EXTIMAGE_FILE_SYSTEM_TYPE := ext4
+          BOARD_ODMIMAGE_FILE_SYSTEM_TYPE := ext4
+          BOARD_VENDOR_DLKMIMAGE_FILE_SYSTEM_TYPE := ext4
+
+          TARGET_COPY_OUT_VENDOR := vendor
+          TARGET_COPY_OUT_PRODUCT := product
+          TARGET_COPY_OUT_SYSTEM_EXT := system_ext
+          TARGET_COPY_OUT_ODM := odm
+          TARGET_COPY_OUT_VENDOR_DLKM := vendor_dlkm"""
+
+          if "BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE" not in bc:
+              bc = bc.replace("BOARD_FLASH_BLOCK_SIZE := 262144 # (BOARD_KERNEL_PAGESIZE * 64)", fs_block, 1)
+
+          broken_block = """BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true
+          BUILD_BROKEN_DUP_RULES := true
+          BUILD_BROKEN_DUP_SYSPROP := true"""
+
+          if "BUILD_BROKEN_DUP_RULES" not in bc:
+              bc = bc.replace("BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true", broken_block, 1)
+
+          with open(bc_mk, "w") as f:
+              f.write(bc)
+          EOF
+
+      - name: Patch Vendor Tree (VNDK Conflict & Firmware Modules)
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          vendor_dir = "vendor_tree"
+          vendor_mk = os.path.join(vendor_dir, "A665L-vendor.mk")
+          android_bp = os.path.join(vendor_dir, "Android.bp")
+
+          # 1. Remove conflicting AOSP AIDL NDK prebuilts
+          conflict_libs = [
+              "android.hardware.light-V2-ndk",
+              "android.hardware.net.nlinterceptor-V1-ndk",
+          ]
+
+          for root, _, files in os.walk(vendor_dir):
+              for fn in files:
+                  if any(fn == f"{lib}.so" for lib in conflict_libs):
+                      os.remove(os.path.join(root, fn))
+
+          if os.path.exists(android_bp):
+              with open(android_bp, "r") as f:
+                  bp = f.read()
+              for lib in conflict_libs:
+                  bp = re.sub(
+                      r'\ncc_prebuilt_library_shared\s*\{[^}]*name:\s*"' + re.escape(lib) + r'"[^}]*\}\s*',
+                      '\n',
+                      bp,
+                      flags=re.DOTALL,
+                  )
+              with open(android_bp, "w") as f:
+                  f.write(bp)
+
+          # 2. Migrate vendor/firmware PRODUCT_COPY_FILES to prebuilt_firmware in Android.bp
+          if os.path.exists(vendor_mk):
+              with open(vendor_mk, "r") as f:
+                  lines = f.readlines()
+
+              new_lines = []
+              fw_modules = []
+              bp_entries = []
+              fw_pattern = re.compile(
+                  r'^\s*vendor/itel/A665L/(proprietary/(?:vendor/)?firmware/[^\s:]+):\$\(TARGET_COPY_OUT_VENDOR\)/(firmware/[^\s\\]+)\s*\\?\s*$'
+              )
+
+              for line in lines:
+                  if any(f"{lib}.so" in line for lib in conflict_libs):
+                      continue
+                  m = fw_pattern.match(line)
+                  if m:
+                      src_rel = m.group(1)
+                      dst_rel = m.group(2)
+                      sub_path = dst_rel[len("firmware/"):]
+                      sub_dir = os.path.dirname(sub_path)
+                      fname = os.path.basename(sub_path)
+                      mod_name = "itel_fw_" + re.sub(r"[^a-zA-Z0-9_.-]", "_", sub_path)
+                      fw_modules.append(mod_name)
+
+                      entry = f'\nprebuilt_firmware {{\n    name: "{mod_name}",\n    src: "{src_rel}",\n'
+                      if sub_dir:
+                          entry += f'    sub_dir: "{sub_dir}",\n'
+                      entry += f'    filename: "{fname}",\n    vendor: true,\n}}\n'
+                      bp_entries.append(entry)
+                  else:
+                      new_lines.append(line)
+
+              if fw_modules:
+                  new_lines.append("\nPRODUCT_PACKAGES += \\\n")
+                  for i, mod in enumerate(fw_modules):
+                      suffix = " \\" if i < len(fw_modules) - 1 else ""
+                      new_lines.append(f"    {mod}{suffix}\n")
+
+                  with open(android_bp, "a") as f:
+                      f.writelines(bp_entries)
+
+              with open(vendor_mk, "w") as f:
+                  f.writelines(new_lines)
+          EOF
+
+      - name: Commit and Push Device Tree
+        working-directory: device_tree
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || (git commit -m "A665L: Fix vendor_ramdisk path and dynamic partition fs types" && git push)
+
+      - name: Commit and Push Vendor Tree
+        working-directory: vendor_tree
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || (git commit -m "A665L: Drop conflicting VNDK NDK libs and use prebuilt_firmware" && git push)
